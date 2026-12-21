@@ -170,4 +170,35 @@ struct OpenWrtBackendTests {
         #expect(OpenWrtPayloadParser.grade(rsrp: -90) == .excellent)
         #expect(OpenWrtPayloadParser.grade(rsrp: -120) == .poor)
     }
+
+    @Test("Online devices follow Wi-Fi association, not DHCP leases")
+    func onlineDevicesFiltering() {
+        func device(_ mac: String, name: String, ip: String, isSelf: Bool = false) -> ConnectedDevice {
+            ConnectedDevice(
+                id: mac, displayMac: mac.uppercased(), wireMac: mac,
+                name: name, ip: ip, isSelf: isSelf
+            )
+        }
+        let leases = [
+            device("aa:aa:aa:aa:aa:01", name: "Mac", ip: "192.168.77.110", isSelf: true),
+            device("aa:aa:aa:aa:aa:02", name: "Ghost", ip: "192.168.77.104"),
+            device("aa:aa:aa:aa:aa:03", name: "iPhone", ip: "192.168.77.103")
+        ]
+        // Ghost (.104) has a lease but is no longer associated.
+        let associated = [
+            device("aa:aa:aa:aa:aa:01", name: "AA:AA:AA:AA:AA:01", ip: "", isSelf: true),
+            device("aa:aa:aa:aa:aa:03", name: "AA:AA:AA:AA:AA:03", ip: "")
+        ]
+        let online = OpenWrtRouterClient.onlineDevices(leases: leases, associated: associated)
+        #expect(Set(online.map(\.wireMac)) == ["aa:aa:aa:aa:aa:01", "aa:aa:aa:aa:aa:03"])
+        // Lease data enriches the associated station's name/IP.
+        #expect(online.first { $0.wireMac.hasSuffix("03") }?.name == "iPhone")
+        #expect(online.first { $0.wireMac.hasSuffix("03") }?.ip == "192.168.77.103")
+        // Wired self device stays even when not associated.
+        let wired = OpenWrtRouterClient.onlineDevices(leases: leases, associated: [])
+        #expect(wired.map(\.wireMac) == ["aa:aa:aa:aa:aa:01"])
+        // No association data at all: fall back to leases.
+        let fallback = OpenWrtRouterClient.onlineDevices(leases: leases, associated: nil)
+        #expect(fallback.count == 3)
+    }
 }

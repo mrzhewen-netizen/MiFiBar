@@ -999,6 +999,31 @@ extension OpenWrtRouterClient {
         return "无服务"
     }
 
+    /// Merge DHCP leases with Wi-Fi association data. When association
+    /// data is available (`associated != nil`), only currently-associated
+    /// stations count as online — leases alone would keep disconnected
+    /// devices listed until expiry. Lease entries enrich name/IP, and the
+    /// local device is kept even when wired/USB-tethered (not associated).
+    /// When association data is unavailable, fall back to the lease list.
+    static func onlineDevices(
+        leases: [ConnectedDevice],
+        associated: [ConnectedDevice]?
+    ) -> [ConnectedDevice] {
+        guard let associated else { return leases }
+        let leasesByMac = Dictionary(
+            leases.map { ($0.wireMac, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var online: [String: ConnectedDevice] = [:]
+        for station in associated {
+            online[station.wireMac] = leasesByMac[station.wireMac] ?? station
+        }
+        for lease in leases where lease.isSelf && online[lease.wireMac] == nil {
+            online[lease.wireMac] = lease
+        }
+        return Array(online.values)
+    }
+
     public func fetchDevices(
         host: String,
         localIdentity: LocalNetworkIdentity
@@ -1028,7 +1053,11 @@ extension OpenWrtRouterClient {
             if !byMac.isEmpty { break }
         }
 
-        // Wi-Fi association lists add currently-associated stations.
+        // Wi-Fi association lists are the source of truth for "online":
+        // DHCP leases persist for hours after a device disconnects, so a
+        // lease-only list looks frozen. Leases only enrich name/IP.
+        var associatedByMac: [String: ConnectedDevice] = [:]
+        var associationAvailable = false
         if let devices = await optionalAuthedCall(host: host, object: "iwinfo", method: "devices"),
            let names = devices.field(["devices"])?.arrayValue?.compactMap({ $0.stringValue }) {
             for device in names {
@@ -1036,12 +1065,12 @@ extension OpenWrtRouterClient {
                     host: host, object: "iwinfo", method: "assoclist",
                     args: ["device": device]
                 ) else { continue }
+                associationAvailable = true
                 for dict in assoc.objectArrays().flatMap({ $0 }) {
                     let value = OpenWrtJSONValue.object(dict)
                     guard let macRaw = value.field(["mac", "macaddr", "mac_addr"])?.stringValue,
-                          let norm = MacAddressHelper.normalize(macRaw),
-                          byMac[norm.wireLower] == nil else { continue }
-                    byMac[norm.wireLower] = ConnectedDevice(
+                          let norm = MacAddressHelper.normalize(macRaw) else { continue }
+                    associatedByMac[norm.wireLower] = ConnectedDevice(
                         id: norm.wireLower,
                         displayMac: norm.displayUpper,
                         wireMac: norm.wireLower,
@@ -1053,7 +1082,10 @@ extension OpenWrtRouterClient {
             }
         }
 
-        let online = byMac.values.sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
+        let online = Self.onlineDevices(
+            leases: Array(byMac.values),
+            associated: associationAvailable ? Array(associatedByMac.values) : nil
+        ).sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
         // No ACL/blacklist equivalent is wired up for OpenWrt yet.
         return (online, [], TelemetryParser.AclWireResponse(aclMode: "0", hasCompleteFields: false))
     }

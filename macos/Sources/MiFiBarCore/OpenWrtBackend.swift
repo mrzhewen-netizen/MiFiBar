@@ -804,8 +804,16 @@ extension OpenWrtRouterClient {
         // name looks cellular, then any up interface with an IPv4 address.
         let wan = Self.pickWanInterface(from: interfaces)
         let stats = wan?.field(["statistics"])
-        let rxBytes = stats?.field(["rx_bytes"])?.intValue.map { UInt64(max(0, $0)) }
-        let txBytes = stats?.field(["tx_bytes"])?.intValue.map { UInt64(max(0, $0)) }
+        var rxBytes = stats?.field(["rx_bytes"])?.intValue.map { UInt64(max(0, $0)) }
+        var txBytes = stats?.field(["tx_bytes"])?.intValue.map { UInt64(max(0, $0)) }
+        if rxBytes == nil || txBytes == nil {
+            // mu300 panel firmware: cumulative counters live on mu300rates.
+            if let rates = await optionalAuthedCall(host: host, object: "mu300rates", method: "rates"),
+               rates.field(["available"])?.boolValue != false {
+                rxBytes = rates.field(["rx"])?.intValue.map { UInt64(max(0, $0)) } ?? rxBytes
+                txBytes = rates.field(["tx"])?.intValue.map { UInt64(max(0, $0)) } ?? txBytes
+            }
+        }
         let isUp = wan?.field(["up"])?.boolValue ?? false
         let userIp = wan?.field(["ipv4-address"])?.arrayValue?.first?
             .field(["address"])?.stringValue ?? ""
@@ -831,12 +839,24 @@ extension OpenWrtRouterClient {
             "network_type", "rat", "mode", "access_technology", "network_mode", "type"
         ])?.stringValue ?? ""
         let badge = Self.networkBadge(networkType: networkType, isUp: isUp, hasModem: modem != nil)
-        let carrier = modemPayload.deepField([
-            "operator", "carrier", "network_provider", "provider", "plmn_name", "operator_name"
-        ])?.stringValue ?? "未知运营商"
+        // mu300 status: cell.operator is {name, plmn, act}, not a string.
+        let operatorInfo = modemPayload.field(["cell"])?.field(["operator"])
+        let plmnNames = ["46000": "中国移动", "46002": "中国移动", "46007": "中国移动",
+                         "46001": "中国联通", "46006": "中国联通", "46009": "中国联通",
+                         "46003": "中国电信", "46005": "中国电信", "46011": "中国电信",
+                         "46015": "中国广电"]
+        let carrier = operatorInfo?.field(["name"])?.stringValue
+            ?? operatorInfo?.field(["plmn"])?.stringValue.flatMap { plmnNames[$0] ?? $0 }
+            ?? modemPayload.deepField([
+                "carrier", "network_provider", "provider", "plmn_name", "operator_name"
+            ])?.stringValue ?? "未知运营商"
         let band = modemPayload.deepField(["band", "bands", "nr_band", "lte_band", "current_band"])?.stringValue
         let pci = modemPayload.deepField(["pci", "nr_pci", "lte_pci", "cell_id"])?.stringValue
-        let cpuTemp = modemPayload.deepField(["cpu_temperature", "temperature", "temp"])?.doubleValue
+        // mu300 status: info.temps = {soc, cpu, modem, board} in °C.
+        let temps = modemPayload.field(["info"])?.field(["temps"])
+        let cpuTemp = temps?.field(["cpu"])?.doubleValue
+            ?? temps?.field(["soc"])?.doubleValue
+            ?? modemPayload.deepField(["cpu_temperature", "temperature", "temp"])?.doubleValue
             ?? sysInfo?.deepField(["temperature", "temp"])?.doubleValue
         let unread = modemPayload.deepField(["sms_unread_num", "unread_sms", "unread", "unread_count"])?.intValue ?? 0
         let release = board?.field(["release"])

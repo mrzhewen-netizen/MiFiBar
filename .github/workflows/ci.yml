@@ -47,6 +47,16 @@ jobs:
           [[ "$ARCHS" == *"arm64"* && "$ARCHS" == *"x86_64"* ]]
           MIFIBAR_SMOKE_EXIT_AFTER=1.5 dist/MiFiBar.app/Contents/MacOS/MiFiBar
 
+      - name: Zip macOS app for download
+        run: /usr/bin/ditto -c -k --sequesterRsrc --keepParent dist/MiFiBar.app MiFiBar-OpenWrt-macOS.zip
+
+      - name: Upload macOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiFiBar-OpenWrt-macOS
+          path: macos/MiFiBar-OpenWrt-macOS.zip
+          if-no-files-found: error
+
   build-and-test-windows:
     runs-on: windows-latest
     defaults:

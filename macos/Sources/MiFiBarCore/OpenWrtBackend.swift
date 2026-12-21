@@ -876,8 +876,16 @@ extension OpenWrtRouterClient {
         snapshot.isConnected = isUp
         snapshot.pppStatusText = isUp ? "已连接" : "未连接"
         snapshot.carrierName = carrier.isEmpty ? "未知运营商" : carrier
-        snapshot.activeSim = OpenWrtPayloadParser.parseActiveSim(from: modemPayload)
+        // mu300 physical mapping (panel-verified): logical_cards[slot] is
+        // the physical card id — 3 = external SIM2, 4 = external SIM1,
+        // 0/1/2 = built-in eSIM 1/2/3. actual_sim alone is just the
+        // logical stack and must not be read as SIM1/SIM2.
+        snapshot.activeSim = Self.physicalActiveCard(from: simInfo)
+            ?? OpenWrtPayloadParser.parseActiveSim(from: modemPayload)
             ?? simInfo.flatMap { OpenWrtPayloadParser.parseActiveSim(from: $0) }
+        if let cards = Self.physicalSupportedCards(from: simInfo), !cards.isEmpty {
+            snapshot.supportedCards = cards
+        }
         snapshot.signalBars4 = OpenWrtPayloadParser.signalBars(rsrp: rsrp)
         snapshot.downloadMbps = downloadMbps
         snapshot.uploadMbps = uploadMbps
@@ -919,6 +927,39 @@ extension OpenWrtRouterClient {
             userIpAddr: userIp,
             rawStations: []
         )
+    }
+
+
+    static func cardOption(forPhysicalID id: Int) -> SimCardOption? {
+        switch id {
+        case 4: return .sim1
+        case 3: return .sim2
+        case 0: return .esimCT
+        case 1: return .esimCU
+        case 2: return .esimCM
+        default: return nil
+        }
+    }
+
+    static func physicalActiveCard(from simInfo: OpenWrtJSONValue?) -> SimCardOption? {
+        guard let simInfo,
+              let physical = simInfo.field(["physical"]),
+              physical.field(["model"])?.stringValue == "f50pro",
+              let slot = logicalSlot(from: simInfo).flatMap(Int.init),
+              let logical = physical.field(["logical_cards"])?.arrayValue,
+              logical.indices.contains(slot),
+              let id = logical[slot].intValue else { return nil }
+        return cardOption(forPhysicalID: Int(id))
+    }
+
+    static func physicalSupportedCards(from simInfo: OpenWrtJSONValue?) -> [SimCardOption]? {
+        guard let physical = simInfo?.field(["physical"]),
+              physical.field(["model"])?.stringValue == "f50pro",
+              let ids = physical.field(["cards"])?.arrayValue else { return nil }
+        let cards = ids.compactMap { $0.intValue.flatMap { cardOption(forPhysicalID: Int($0)) } }
+        // Keep the UI order: external SIM1, SIM2, then built-in eSIMs.
+        let order: [SimCardOption] = [.sim1, .sim2, .esimCT, .esimCU, .esimCM]
+        return order.filter { cards.contains($0) }
     }
 
     static func pickWanInterface(from dump: OpenWrtJSONValue?) -> OpenWrtJSONValue? {

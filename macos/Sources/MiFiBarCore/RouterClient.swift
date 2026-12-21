@@ -1579,7 +1579,11 @@ public actor RouterClient {
         allowUnverifiedWrites: Bool = false
     ) async throws -> ParsedOverviewResult {
         clearReadAuthLatch(for: ip)
-        if backendMode == .openWrt || (backendMode == .auto && await detectOpenWrt(ip: ip)) {
+        var useOpenWrt = backendMode == .openWrt
+        if backendMode == .auto {
+            useOpenWrt = await detectOpenWrt(ip: ip)
+        }
+        if useOpenWrt {
             // Explicit password is verified by ubus login inside; the caller
             // saves it to Keychain only after this succeeds.
             return try await openWrtClient.verify(

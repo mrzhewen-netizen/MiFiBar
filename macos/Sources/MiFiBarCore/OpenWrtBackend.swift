@@ -152,8 +152,8 @@ public enum OpenWrtJSONValue: Equatable, Sendable {
     }
 
     /// All arrays of objects found anywhere below (SMS / lease / station lists).
-    public func objectArrays() -> [[String: OpenWrtJSONValue]] {
-        var out: [[String: OpenWrtJSONValue]] = []
+    public func objectArrays() -> [[[String: OpenWrtJSONValue]]] {
+        var out: [[[String: OpenWrtJSONValue]]] = []
         switch self {
         case .array(let array):
             let dicts = array.compactMap { $0.objectValue }
@@ -621,8 +621,10 @@ public actor OpenWrtRouterClient {
                 let lowered = object.lowercased()
                 guard OpenWrtDiscoveredAPI.modemObjectHints.contains(where: { lowered.contains($0) })
                 else { continue }
-                let listed = (try? await rpc(host: host, method: "list", params: [session, object]))
-                    ?? (try? await rpc(host: host, method: "list", params: [object]))
+                var listed = try? await rpc(host: host, method: "list", params: [session, object])
+                if listed == nil {
+                    listed = try? await rpc(host: host, method: "list", params: [object])
+                }
                 if let listed {
                     let parsed = Self.parseObjectList(listed)
                     if let methods = parsed[object], !methods.isEmpty {
@@ -1024,10 +1026,11 @@ extension OpenWrtRouterClient {
             allowUnverifiedWrites: allowUnverifiedWrites, write: true
         )
         for id in ids {
+            let idValue: Any = Int(id) ?? id
             let variants: [[String: Any]] = [
-                ["id": Int(id) ?? id],
-                ["ids": [Int(id) ?? id]],
-                ["index": Int(id) ?? id],
+                ["id": idValue],
+                ["ids": [idValue]],
+                ["index": idValue],
                 ["msg_id": id]
             ]
             var done = false

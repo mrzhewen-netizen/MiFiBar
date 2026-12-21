@@ -314,7 +314,16 @@ public enum OpenWrtPayloadParser {
             guard !number.isEmpty || !body.isEmpty else { continue }
             let id = value.field(["id", "index", "msg_id", "message_id"])?.stringValue ?? "owrt-\(offset)"
             let rawDate = value.field(["date", "time", "timestamp", "datetime", "received_at", "created_at"])?.stringValue ?? ""
-            var tag = parseSmsTag(value.field(["tag", "read", "is_read", "status", "state", "unread"]))
+            var tag: SmsTag
+            if let readFlag = value.field(["read", "is_read"])?.boolValue {
+                // Boolean read flag: false means unread (bool stringValue
+                // is "0"/"1", which would invert this in parseSmsTag).
+                tag = readFlag ? .read : .unread
+            } else if let unreadFlag = value.field(["unread"])?.boolValue {
+                tag = unreadFlag ? .unread : .read
+            } else {
+                tag = parseSmsTag(value.field(["tag", "status", "state"]))
+            }
             if value.field(["dir"])?.stringValue?.lowercased() == "mo" { tag = .sent }
             items.append(SmsItem(
                 id: id,

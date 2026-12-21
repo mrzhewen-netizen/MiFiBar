@@ -672,7 +672,24 @@ public actor OpenWrtRouterClient {
                 }
             }
         }
-        let api = OpenWrtDiscoveredAPI.discover(methodsByObject: methodsByObject)
+        var api = OpenWrtDiscoveredAPI.discover(methodsByObject: methodsByObject)
+        if api.modemObject == nil {
+            // Some firmware ACLs refuse ubus `list` entirely (empty result)
+            // while still answering direct calls. Probe the known mu300
+            // panel object instead of relying on enumeration.
+            let knownMethods = ["status", "sim_get", "physical_sim_get",
+                                "sms_list", "sms_show", "sms_send", "sms_job",
+                                "sms_delete", "data_sim_set", "data_sim_status"]
+            for candidate in ["mu300dash", "mu300.dash", "modem"] {
+                if let payload = await optionalAuthedCall(
+                    host: host, object: candidate, method: "sim_get"
+                ), payload != .null {
+                    methodsByObject[candidate] = knownMethods
+                    api = OpenWrtDiscoveredAPI.discover(methodsByObject: methodsByObject)
+                    break
+                }
+            }
+        }
         apiByHost[host] = api
         return api
     }
@@ -762,7 +779,10 @@ extension OpenWrtRouterClient {
         let api = try await discoveredAPI(host: host, explicitPassword: explicitPassword)
         let board = await optionalAuthedCall(host: host, object: "system", method: "board")
         let sysInfo = await optionalAuthedCall(host: host, object: "system", method: "info")
-        let interfaces = await optionalAuthedCall(host: host, object: "network.interface", method: "dump")
+        var interfaces = await optionalAuthedCall(host: host, object: "network.interface", method: "dump")
+        if interfaces == nil {
+            interfaces = await optionalAuthedCall(host: host, object: "luci-rpc", method: "getNetworkDevices")
+        }
 
         var simInfo: OpenWrtJSONValue?
         if let object = api.modemObject, let method = api.simInfoMethod, method != api.statusMethod {
@@ -882,7 +902,18 @@ extension OpenWrtRouterClient {
     }
 
     static func pickWanInterface(from dump: OpenWrtJSONValue?) -> OpenWrtJSONValue? {
-        guard let interfaces = dump?.field(["interface"])?.arrayValue else { return nil }
+        // network.interface dump: {interface: [...]}
+        // luci-rpc getNetworkDevices: {deviceName: {up, statistics, ...}}
+        var interfaces = dump?.field(["interface"])?.arrayValue ?? []
+        if interfaces.isEmpty, let devices = dump?.objectValue {
+            interfaces = devices.compactMap { name, value in
+                guard var dict = value.objectValue, dict["statistics"] != nil else { return nil }
+                if dict["interface"] == nil { dict["interface"] = .string(name) }
+                if dict["up"] == nil { dict["up"] = .bool(true) }
+                return OpenWrtJSONValue.object(dict)
+            }
+        }
+        guard !interfaces.isEmpty else { return nil }
         func score(_ iface: OpenWrtJSONValue) -> Int {
             let name = (iface.field(["interface"])?.stringValue ?? "").lowercased()
             var value = 0

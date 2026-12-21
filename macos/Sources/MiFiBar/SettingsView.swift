@@ -21,6 +21,9 @@ struct SettingsView: View {
 
     // Connection & Keychain
     @State private var gatewayIPDraft: String = MiFiViewModel.defaultGatewayIP
+    @State private var backendModeDraft: GatewayBackendMode = .auto
+    @State private var openWrtHostDraft: String = ""
+    @State private var openWrtUsernameDraft: String = "root"
     @State private var passwordDraft: String = ""
     @State private var isPasswordVisible: Bool = false
     @State private var isTestingConnection: Bool = false
@@ -629,6 +632,55 @@ struct SettingsView: View {
             Text("设备连接")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(theme.text)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("设备后端（自动 = 原厂优先，识别到 OpenWrt 时自动切换）")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                Picker("设备后端", selection: $backendModeDraft) {
+                    ForEach(GatewayBackendMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            if backendModeDraft != .stock {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("OpenWrt 地址（留空 = 网关 IP）")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(theme.muted)
+                        MagpieInputBox(cornerRadius: 8) {
+                            AsciiInputField(
+                                text: $openWrtHostDraft,
+                                placeholder: "192.168.77.1",
+                                isSecure: false,
+                                isMonospaced: true,
+                                horizontalInset: 9,
+                                verticalInset: 6
+                            )
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("OpenWrt 用户名")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(theme.muted)
+                        MagpieInputBox(cornerRadius: 8) {
+                            AsciiInputField(
+                                text: $openWrtUsernameDraft,
+                                placeholder: "root",
+                                isSecure: false,
+                                isMonospaced: true,
+                                horizontalInset: 9,
+                                verticalInset: 6
+                            )
+                        }
+                    }
+                    .frame(width: 110)
+                }
+            }
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("局域网网关 IP（仅限私有网段）")
@@ -1472,6 +1524,9 @@ struct SettingsView: View {
     private func syncInitialDrafts() {
         viewModel.syncLaunchAtLoginFromSystem()
         gatewayIPDraft = viewModel.gatewayIP
+        backendModeDraft = viewModel.gatewayBackendMode
+        openWrtHostDraft = viewModel.openWrtHost
+        openWrtUsernameDraft = viewModel.openWrtUsername
         passwordDraft = ""
         isPasswordVisible = false
         isConfirmingClearPassword = false
@@ -1557,6 +1612,11 @@ struct SettingsView: View {
     }
 
     private func submitSaveAndTestConnection() {
+        viewModel.setGatewayBackend(
+            mode: backendModeDraft,
+            openWrtHost: openWrtHostDraft,
+            openWrtUsername: openWrtUsernameDraft
+        )
         let ip = gatewayIPDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let pwdToPass: String? = passwordDraft.isEmpty ? nil : passwordDraft
         isTestingConnection = true

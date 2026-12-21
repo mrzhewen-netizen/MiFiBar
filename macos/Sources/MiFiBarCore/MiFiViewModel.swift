@@ -230,6 +230,9 @@ public final class MiFiViewModel: ObservableObject {
     @Published public private(set) var autoCheckUpdates: Bool
     @Published public private(set) var includePrereleaseUpdates: Bool
     @Published public private(set) var allowUnverifiedZteWrites: Bool
+    @Published public private(set) var gatewayBackendMode: GatewayBackendMode
+    @Published public private(set) var openWrtHost: String
+    @Published public private(set) var openWrtUsername: String
     @Published public private(set) var isExportingDiagnostic: Bool = false
     @Published public private(set) var needsLoginItemApproval: Bool = false
     @Published public private(set) var launchAtLoginSyncRevision: UInt64 = 0
@@ -305,6 +308,9 @@ public final class MiFiViewModel: ObservableObject {
         static let autoCheckUpdates = "com.mifibar.pref.autoCheckUpdates"
         static let includePrereleaseUpdates = "com.mifibar.pref.includePrereleaseUpdates"
         static let allowUnverifiedWrites = "com.mifibar.pref.allowUnverifiedWrites"
+        static let gatewayBackendMode = "com.mifibar.pref.gatewayBackendMode"
+        static let openWrtHost = "com.mifibar.pref.openWrtHost"
+        static let openWrtUsername = "com.mifibar.pref.openWrtUsername"
         static let lastUpdateCheckTimestamp = "com.mifibar.pref.lastUpdateCheckTimestamp"
         static let supportedCards = "com.mifibar.pref.supportedCards"
         static let simSlotScheme = "com.mifibar.pref.simSlotScheme"
@@ -507,6 +513,21 @@ public final class MiFiViewModel: ObservableObject {
             self.includePrereleaseUpdates = defaults.bool(forKey: Keys.includePrereleaseUpdates)
         }
         self.allowUnverifiedZteWrites = defaults.bool(forKey: Keys.allowUnverifiedWrites)
+        self.gatewayBackendMode = GatewayBackendMode(
+            rawValue: defaults.string(forKey: Keys.gatewayBackendMode) ?? ""
+        ) ?? .auto
+        self.openWrtHost = defaults.string(forKey: Keys.openWrtHost) ?? ""
+        self.openWrtUsername = defaults.string(forKey: Keys.openWrtUsername) ?? "root"
+        let backendMode = self.gatewayBackendMode
+        let backendHost = self.openWrtHost
+        let backendUser = self.openWrtUsername
+        Task { [routerClient] in
+            await routerClient.configureBackend(
+                mode: backendMode,
+                openWrtHost: backendHost.isEmpty ? nil : backendHost,
+                openWrtUsername: backendUser
+            )
+        }
         self.launchAtLogin = (loginItems.status() == .enabled)
 
         self.selectedTab = .overview
@@ -2213,6 +2234,27 @@ public final class MiFiViewModel: ObservableObject {
     public func setAllowUnverifiedZteWrites(_ enabled: Bool) {
         allowUnverifiedZteWrites = enabled
         defaults.set(enabled, forKey: Keys.allowUnverifiedWrites)
+    }
+
+    public func setGatewayBackend(mode: GatewayBackendMode, openWrtHost: String, openWrtUsername: String) {
+        gatewayBackendMode = mode
+        self.openWrtHost = openWrtHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = openWrtUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.openWrtUsername = user.isEmpty ? "root" : user
+        defaults.set(mode.rawValue, forKey: Keys.gatewayBackendMode)
+        defaults.set(self.openWrtHost, forKey: Keys.openWrtHost)
+        defaults.set(self.openWrtUsername, forKey: Keys.openWrtUsername)
+        let client = routerClient
+        let host = self.openWrtHost
+        let username = self.openWrtUsername
+        Task {
+            await client.configureBackend(
+                mode: mode,
+                openWrtHost: host.isEmpty ? nil : host,
+                openWrtUsername: username
+            )
+            await client.resetSession()
+        }
     }
 
     public func copyDiagnosticSnapshot() async {

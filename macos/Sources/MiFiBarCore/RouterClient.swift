@@ -240,6 +240,18 @@ public actor RouterClient {
     }
     private var cachedSmsResult: CachedSmsResult?
 
+    // MARK: - OpenWrt backend routing
+    //
+    // `.auto` (default): stock /goform/ first; if the gateway does not answer
+    // like a ZTE stock device but rpcd answers on /ubus, the OpenWrt backend
+    // takes over for that IP. The resolution is cached per IP and cleared on
+    // resetSession, so dual-boot devices re-detect after switching systems.
+
+    private let openWrtClient: OpenWrtRouterClient
+    private var backendMode: GatewayBackendMode = .auto
+    private var openWrtHostOverride: String?
+    private var resolvedOpenWrtByIP: [String: (isOpenWrt: Bool, at: Date)] = [:]
+
     public init(
         transport: RouterHTTPTransport = EphemeralRouterHTTPTransport(),
         credentials: CredentialStoring = ClassicKeychainStore(),
@@ -250,6 +262,54 @@ public actor RouterClient {
         self.credentials = credentials
         self.pollSleepNs = pollSleepNs
         self.nowProvider = nowProvider
+        self.openWrtClient = OpenWrtRouterClient(
+            transport: transport,
+            credentials: credentials,
+            nowProvider: nowProvider
+        )
+    }
+
+    public func configureBackend(mode: GatewayBackendMode, openWrtHost: String?, openWrtUsername: String) async {
+        backendMode = mode
+        let host = openWrtHost?.trimmingCharacters(in: .whitespacesAndNewlines)
+        openWrtHostOverride = (host?.isEmpty == false && GatewayIPValidator.isValidRFC1918(host!)) ? host : nil
+        resolvedOpenWrtByIP.removeAll()
+        await openWrtClient.configure(username: openWrtUsername)
+        await openWrtClient.resetSession()
+    }
+
+    /// Host to talk ubus to: explicit override wins over the gateway IP
+    /// (dual-boot devices often use 192.168.0.1 stock / 192.168.77.1 OpenWrt).
+    private func openWrtHost(for ip: String) -> String {
+        openWrtHostOverride ?? ip
+    }
+
+    private func shouldUseOpenWrt(ip: String) async -> Bool {
+        switch backendMode {
+        case .stock:
+            return false
+        case .openWrt:
+            return true
+        case .auto:
+            if let resolved = resolvedOpenWrtByIP[ip] {
+                return resolved.isOpenWrt
+            }
+            return false
+        }
+    }
+
+    /// Auto-mode fallback probe, called after a stock-path failure.
+    private func detectOpenWrt(ip: String) async -> Bool {
+        guard backendMode == .auto else { return backendMode == .openWrt }
+        // Re-probe at most once a minute so dual-boot system switches on the
+        // same IP are picked up without probing on every failed poll.
+        if let resolved = resolvedOpenWrtByIP[ip],
+           nowProvider().timeIntervalSince(resolved.at) < 60 {
+            return resolved.isOpenWrt
+        }
+        let found = await openWrtClient.probe(host: openWrtHost(for: ip))
+        resolvedOpenWrtByIP[ip] = (found, nowProvider())
+        return found
     }
 
     public func clearRejectedLatch(for ip: String) {
@@ -314,6 +374,11 @@ public actor RouterClient {
     }
 
     public func resetSession(preservingIP: String? = nil) {
+        if preservingIP == nil {
+            resolvedOpenWrtByIP.removeAll()
+            let client = openWrtClient
+            Task { await client.resetSession() }
+        }
         if let keepIP = preservingIP {
             if cachedSmsResult?.ip != keepIP {
                 cachedSmsResult = nil
@@ -980,6 +1045,30 @@ public actor RouterClient {
     }
 
     public func fetchOverview(ip: String, allowSessionAuth: Bool = true) async throws -> ParsedOverviewResult {
+        if await shouldUseOpenWrt(ip: ip) {
+            return try await openWrtClient.fetchOverview(
+                host: openWrtHost(for: ip),
+                allowSessionAuth: allowSessionAuth
+            )
+        }
+        do {
+            return try await fetchStockOverview(ip: ip, allowSessionAuth: allowSessionAuth)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Auto mode: a gateway that is not stock ZTE may be OpenWrt
+            // (dual-boot F50 Pro). Probe rpcd once and fall over if present.
+            if backendMode == .auto, await detectOpenWrt(ip: ip) {
+                return try await openWrtClient.fetchOverview(
+                    host: openWrtHost(for: ip),
+                    allowSessionAuth: allowSessionAuth
+                )
+            }
+            throw error
+        }
+    }
+
+    private func fetchStockOverview(ip: String, allowSessionAuth: Bool = true) async throws -> ParsedOverviewResult {
         if let cached = cachedProfileByIP[ip] {
             if cached.family == .f40RedCap {
                 return try await fetchF40Overview(ip: ip, profile: cached, allowSessionAuth: allowSessionAuth)
@@ -1118,6 +1207,9 @@ public actor RouterClient {
         userIpAddr: String,
         localIdentity: LocalNetworkIdentity
     ) async throws -> (online: [ConnectedDevice], blocked: [BlockedDevice], acl: TelemetryParser.AclWireResponse) {
+        if await shouldUseOpenWrt(ip: ip) {
+            return try await openWrtClient.fetchDevices(host: openWrtHost(for: ip), localIdentity: localIdentity)
+        }
         let isF40 = (cachedProfileByIP[ip]?.family == .f40RedCap)
         let isMU3353 = Self.isMU3353Profile(cachedProfileByIP[ip])
         var effectiveStations = rawStations
@@ -1201,6 +1293,9 @@ public actor RouterClient {
     }
 
     public func fetchSmsAndCapacity(ip: String, now: Date = Date()) async throws -> (items: [SmsItem], used: Int, total: Int) {
+        if await shouldUseOpenWrt(ip: ip) {
+            return try await openWrtClient.fetchSms(host: openWrtHost(for: ip))
+        }
         let isMU3353 = Self.isMU3353Profile(cachedProfileByIP[ip])
         if isMU3353, redEncryptKeyByIP[ip] == nil,
            mu3353PostAuthTelemetryEmptyByIP[ip] != true,
@@ -1405,6 +1500,21 @@ public actor RouterClient {
     }
 
     public func fetchRedactedDiagnosticJSON(ip: String) async throws -> String {
+        if await shouldUseOpenWrt(ip: ip) {
+            // Object/method names only — exactly what's needed to verify the
+            // modem API mapping, with no device identifiers or SMS content.
+            let api = try await openWrtClient.discoveredAPI(host: openWrtHost(for: ip))
+            let payload: [String: Any] = [
+                "backend": "openwrt-ubus",
+                "modemObject": api.modemObject ?? "",
+                "objects": api.methodsByObject
+            ]
+            let data = try JSONSerialization.data(
+                withJSONObject: payload,
+                options: [.prettyPrinted, .sortedKeys]
+            )
+            return String(decoding: data, as: UTF8.self)
+        }
         let targetCmd: String = {
             if let cached = cachedProfileByIP[ip] {
                 return cmdList(for: cached)
@@ -1469,6 +1579,14 @@ public actor RouterClient {
         allowUnverifiedWrites: Bool = false
     ) async throws -> ParsedOverviewResult {
         clearReadAuthLatch(for: ip)
+        if backendMode == .openWrt || (backendMode == .auto && await detectOpenWrt(ip: ip)) {
+            // Explicit password is verified by ubus login inside; the caller
+            // saves it to Keychain only after this succeeds.
+            return try await openWrtClient.verify(
+                host: openWrtHost(for: ip),
+                explicitPassword: explicitPassword
+            )
+        }
         let hasExplicit = !(explicitPassword ?? "").isEmpty
         let overview = try await fetchOverview(ip: ip, allowSessionAuth: !hasExplicit)
         if let pwd = explicitPassword, !pwd.isEmpty {
@@ -1953,6 +2071,9 @@ public actor RouterClient {
         newName: String,
         allowUnverifiedWrites: Bool = false
     ) async throws {
+        if await shouldUseOpenWrt(ip: ip) {
+            throw RouterClientError.writeRejected("OpenWrt 后端暂不支持设备改名，请在 LuCI 面板操作")
+        }
         let validatedName: String
         switch DeviceNameValidator.validate(newName) {
         case .success(let v): validatedName = v
@@ -2034,6 +2155,9 @@ public actor RouterClient {
         localIdentity: LocalNetworkIdentity,
         allowUnverifiedWrites: Bool = false
     ) async throws {
+        if await shouldUseOpenWrt(ip: ip) {
+            throw RouterClientError.writeRejected("OpenWrt 后端暂不支持拉黑设备，请在 LuCI 面板操作")
+        }
         guard let norm = MacAddressHelper.normalize(device.wireMac) else {
             throw RouterClientError.writeRejected("无效的设备 MAC 地址")
         }
@@ -2088,6 +2212,9 @@ public actor RouterClient {
         wireMac: String,
         allowUnverifiedWrites: Bool = false
     ) async throws {
+        if await shouldUseOpenWrt(ip: ip) {
+            throw RouterClientError.writeRejected("OpenWrt 后端暂不支持解除拉黑，请在 LuCI 面板操作")
+        }
         guard let norm = MacAddressHelper.normalize(wireMac) else {
             throw RouterClientError.writeRejected("无效的设备 MAC 地址")
         }
@@ -2163,6 +2290,13 @@ public actor RouterClient {
             }
         }
         guard !cleanIds.isEmpty else { return }
+        if await shouldUseOpenWrt(ip: ip) {
+            try await openWrtClient.markSmsRead(
+                host: openWrtHost(for: ip), ids: cleanIds,
+                allowUnverifiedWrites: allowUnverifiedWrites
+            )
+            return
+        }
         try await executeSignedWrite(
             ip: ip,
             pairs: [
@@ -2199,6 +2333,13 @@ public actor RouterClient {
             }
         }
         guard !cleanIds.isEmpty else { return }
+        if await shouldUseOpenWrt(ip: ip) {
+            try await openWrtClient.deleteSms(
+                host: openWrtHost(for: ip), ids: cleanIds,
+                allowUnverifiedWrites: allowUnverifiedWrites
+            )
+            return
+        }
         try await executeSignedWrite(
             ip: ip,
             pairs: [
@@ -2224,6 +2365,16 @@ public actor RouterClient {
         allowUnverifiedWrites: Bool = false,
         now: Date = Date()
     ) async throws {
+        if await shouldUseOpenWrt(ip: ip) {
+            try await openWrtClient.sendSms(
+                host: openWrtHost(for: ip),
+                recipient: recipient,
+                body: body,
+                activeSim: activeSim,
+                allowUnverifiedWrites: allowUnverifiedWrites
+            )
+            return
+        }
         let effectiveSim: SimCardOption? = (scheme == .singlePhysical) ? (activeSim ?? .sim1) : activeSim
         if let sim = effectiveSim, sim.isBuiltInESIM(for: scheme) {
             throw RouterClientError.esimSmsDisabled
@@ -2363,6 +2514,14 @@ public actor RouterClient {
         allowUnverifiedWrites: Bool = false,
         maxSeconds: TimeInterval = 45
     ) async throws {
+        if await shouldUseOpenWrt(ip: ip) {
+            try await openWrtClient.switchSim(
+                host: openWrtHost(for: ip),
+                target: target,
+                allowUnverifiedWrites: allowUnverifiedWrites
+            )
+            return
+        }
         guard let expectedWireSlot = target.wireSlotValue(for: scheme) else {
             throw RouterClientError.writeRejected("当前单卡机型不支持切换卡槽")
         }

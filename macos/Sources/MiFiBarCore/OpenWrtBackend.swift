@@ -1046,6 +1046,46 @@ extension OpenWrtRouterClient {
         return wifi.field(["clients"])?.arrayValue ?? []
     }
 
+    /// MACs of association-table rows anywhere in a payload: dicts that
+    /// carry a MAC plus a radio metric (signal/inactive/rates), which
+    /// distinguishes station rows from DHCP lease rows.
+    static func assocMacs(from payload: OpenWrtJSONValue) -> [String] {
+        var macs: [String] = []
+        func walk(_ value: OpenWrtJSONValue) {
+            switch value {
+            case .object(let dict):
+                let v = OpenWrtJSONValue.object(dict)
+                if let mac = v.field(["mac", "macaddr"])?.stringValue,
+                   v.field(["signal", "inactive", "rx_rate", "tx_rate", "noise"]) != nil {
+                    macs.append(mac)
+                }
+                for child in dict.values { walk(child) }
+            case .array(let array):
+                for child in array { walk(child) }
+            default:
+                break
+            }
+        }
+        walk(payload)
+        return macs
+    }
+
+    /// Key names only (top level + one nested level), for diagnostics.
+    static func keyShape(of payload: OpenWrtJSONValue) -> [String: Any] {
+        guard let dict = payload.objectValue else { return [:] }
+        var out: [String: Any] = [:]
+        for (key, value) in dict {
+            if let nested = value.objectValue {
+                out[key] = nested.keys.sorted()
+            } else if let array = value.arrayValue {
+                out[key] = "array(\(array.count))"
+            } else {
+                out[key] = "scalar"
+            }
+        }
+        return out
+    }
+
     /// Counts-only probe of the device-list sources, for the redacted
     /// diagnostic export. No MACs, IPs, or hostnames leave the device.
     public func deviceSourceDiagnostic(host: String) async -> [String: Any] {
@@ -1083,14 +1123,25 @@ extension OpenWrtRouterClient {
            let object = api.modemObject, let method = api.statusMethod {
             var args: [String: Any] = [:]
             if object == "mu300dash" { args["slot"] = "0" }
-            if let status = await optionalAuthedCall(host: host, object: object, method: method, args: args),
-               let clients = Self.wifiClients(from: status) {
-                out["mu300WifiClients"] = clients.count
+            if let status = await optionalAuthedCall(host: host, object: object, method: method, args: args) {
+                out["mu300WifiClients"] = Self.wifiClients(from: status)?.count ?? "unavailable"
+                out["statusKeys"] = Self.keyShape(of: status)
             } else {
                 out["mu300WifiClients"] = "unavailable"
             }
         } else {
             out["mu300WifiClients"] = "unavailable"
+        }
+        if let wireless = await optionalAuthedCall(host: host, object: "luci-rpc", method: "getWirelessDevices") {
+            out["luciWirelessAssoc"] = Self.assocMacs(from: wireless).count
+            out["luciWirelessKeys"] = Self.keyShape(of: wireless)
+        } else {
+            out["luciWirelessAssoc"] = "unavailable"
+        }
+        if let hints = await optionalAuthedCall(host: host, object: "luci-rpc", method: "getHostHints") {
+            out["luciHostHints"] = hints.objectValue?.count ?? "unavailable"
+        } else {
+            out["luciHostHints"] = "unavailable"
         }
         return out
     }
@@ -1198,6 +1249,27 @@ extension OpenWrtRouterClient {
                         wireMac: norm.wireLower,
                         name: hostName.isEmpty ? norm.displayUpper : hostName,
                         ip: client.field(["ip", "ipaddr"])?.stringValue ?? "",
+                        isSelf: localIdentity.macAddressesLower.contains(norm.wireLower)
+                    )
+                }
+            }
+        }
+
+        // Last association source: luci-rpc getWirelessDevices, whose
+        // payload may embed per-interface assoclist rows.
+        if !associationAvailable,
+           let wireless = await optionalAuthedCall(host: host, object: "luci-rpc", method: "getWirelessDevices") {
+            let macs = Self.assocMacs(from: wireless)
+            if !macs.isEmpty {
+                associationAvailable = true
+                for macRaw in macs {
+                    guard let norm = MacAddressHelper.normalize(macRaw) else { continue }
+                    associatedByMac[norm.wireLower] = ConnectedDevice(
+                        id: norm.wireLower,
+                        displayMac: norm.displayUpper,
+                        wireMac: norm.wireLower,
+                        name: norm.displayUpper,
+                        ip: "",
                         isSelf: localIdentity.macAddressesLower.contains(norm.wireLower)
                     )
                 }

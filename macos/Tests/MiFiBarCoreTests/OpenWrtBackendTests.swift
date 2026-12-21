@@ -234,4 +234,23 @@ struct OpenWrtBackendTests {
         let empty = OpenWrtJSONValue.object(["wifi": .object(["clients": .array([])])])
         #expect(OpenWrtRouterClient.wifiClients(from: empty)?.count == 0)
     }
+
+    @Test("assoc walker finds station rows, ignores lease rows")
+    func assocWalker() {
+        let payload = OpenWrtJSONValue.object([
+            "wlan0": .object([
+                "interfaces": .array([
+                    .object(["assoclist": .array([
+                        .object(["mac": .string("aa:aa:aa:aa:aa:01"), "signal": .int(-50)]),
+                        .object(["mac": .string("aa:aa:aa:aa:aa:03"), "inactive": .int(120)])
+                    ])])
+                ]),
+                "leases": .array([
+                    .object(["macaddr": .string("aa:aa:aa:aa:aa:02"), "ipaddr": .string("192.168.77.104")])
+                ])
+            ])
+        ])
+        #expect(Set(OpenWrtRouterClient.assocMacs(from: payload))
+            == ["aa:aa:aa:aa:aa:01", "aa:aa:aa:aa:aa:03"])
+    }
 }

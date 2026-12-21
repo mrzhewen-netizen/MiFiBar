@@ -129,3 +129,16 @@ can be corrected in minutes.
 - Password keying: Keychain entry is keyed by gateway IP, not OpenWrt host
   (see above). Stock and OpenWrt passwords for the same typed IP share one
   entry — if they differ, re-save after switching systems.
+
+## Update 2026-12-20: mu300 API source-verified
+
+Panel source checked (dikeckaan/mu300-linux + kanoqwq/u30pro_openwrt):
+object `mu300dash`, all-String params, logical `slot` "0"/"1",
+sms_list(page,slot) preview rows, sms_show marks read, sms_send(num,text,slot)
+async via sms_job, sms_delete(id,sim,slot), sim_get(actual_sim/saved_sim/
+physical), data_sim_set(target) async via data_sim_status, F50 Pro physical
+targets `f50pro-card-<id>` (built-in 0/1/2, external SIM1=4, SIM2=3).
+Replies carry `ok` and must be checked. Backend now uses this verified path
+for mu300dash and keeps the guessed fallback for other firmware. Full
+record: `~/workspace/research/github-repos/2026-12-20-mu300-panel-api-alignment.md`.
+Still unverified on device: built-in card ↔ carrier eSIM ordering.

@@ -25,6 +25,62 @@ struct OpenWrtBackendTests {
         #expect(api.hasModemWrites)
     }
 
+    @Test("Discovery maps the source-verified mu300dash API")
+    func mu300Discovery() {
+        let api = OpenWrtDiscoveredAPI.discover(methodsByObject: [
+            "session": ["login", "access"],
+            "system": ["board", "info"],
+            "mu300status": ["status", "cells", "sysinfo", "sms_head"],
+            "mu300.modem": ["signal", "collect"],
+            "mu300dash": ["status", "cells", "signal", "sim_get", "data_sim_get",
+                          "physical_sim_get", "data_sim_set", "data_sim_status",
+                          "sms_list", "sms_show", "sms_send", "sms_job",
+                          "sms_delete", "sms_sync", "lock_get", "lock_set"]
+        ])
+        #expect(api.modemObject == "mu300dash")
+        #expect(api.smsListMethod == "sms_list")
+        #expect(api.smsSendMethod == "sms_send")
+        #expect(api.smsDeleteMethod == "sms_delete")
+        #expect(api.smsMarkReadMethod == "sms_show")
+        #expect(api.smsJobMethod == "sms_job")
+        #expect(api.simSwitchMethod == "data_sim_set")
+        #expect(api.simSwitchStatusMethod == "data_sim_status")
+        #expect(api.simInfoMethod == "sim_get")
+        #expect(api.physicalSimMethod == "physical_sim_get")
+        #expect(api.hasModemWrites)
+    }
+
+    @Test("mu300 SMS list rows parse preview, peer, dir and status")
+    func mu300SmsParsing() throws {
+        let json = """
+        {"total": 2, "unread": 1, "page": 1, "pages": 1,
+         "sim_used": 3, "sim_total": 50, "msgs": [
+          {"id": "9", "status": "unread", "dir": "mt", "peer": "10086",
+           "time": "2026-12-20 21:00:00", "preview": "验证码 654321"},
+          {"id": "8", "status": "read", "dir": "mo", "peer": "10086",
+           "time": "2026-12-20 20:00:00", "preview": "hello"}
+        ]}
+        """
+        let payload = OpenWrtJSONValue(any: try JSONSerialization.jsonObject(with: Data(json.utf8)))
+        let items = OpenWrtPayloadParser.parseSmsItems(from: payload)
+        #expect(items.count == 2)
+        #expect(items[0].otpCode == "654321")
+        #expect(items[0].tag == .unread)
+        #expect(items[1].tag == .sent)
+    }
+
+    @Test("mu300 data_sim_set targets follow the F50 Pro card mapping")
+    func mu300Targets() {
+        #expect(OpenWrtRouterClient.mu300Target(for: .esimCM, physicalModel: "f50pro") == "f50pro-card-0")
+        #expect(OpenWrtRouterClient.mu300Target(for: .esimCT, physicalModel: "f50pro") == "f50pro-card-1")
+        #expect(OpenWrtRouterClient.mu300Target(for: .esimCU, physicalModel: "f50pro") == "f50pro-card-2")
+        #expect(OpenWrtRouterClient.mu300Target(for: .sim1, physicalModel: "f50pro") == "f50pro-card-4")
+        #expect(OpenWrtRouterClient.mu300Target(for: .sim2, physicalModel: "f50pro") == "f50pro-card-3")
+        #expect(OpenWrtRouterClient.mu300Target(for: .sim1, physicalModel: nil) == "0")
+        #expect(OpenWrtRouterClient.mu300Target(for: .sim2, physicalModel: nil) == "1")
+        #expect(OpenWrtRouterClient.mu300Target(for: .esimCT, physicalModel: nil) == nil)
+    }
+
     @Test("Discovery ignores standard objects and tolerates unknown names")
     func discoveryUnknown() {
         let api = OpenWrtDiscoveredAPI.discover(methodsByObject: [

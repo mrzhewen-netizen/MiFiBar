@@ -8,12 +8,19 @@ import Foundation
 // /cgi-bin/luci/admin/modem/*). Stock firmware keeps using the /goform/ path
 // in RouterClient; this file only speaks to rpcd's /ubus endpoint.
 //
-// The firmware's modem panel code is not public, so modem object/method names
-// are DISCOVERED at runtime: after session login we `list` ubus objects,
-// pick modem-looking objects, and map method names by keyword with fallbacks.
-// Everything modem-specific is therefore best-effort until verified against a
-// real device's `ubus list` output. Standard objects (session, system,
-// network.interface, iwinfo, dhcp/luci-rpc leases) follow stock OpenWrt.
+// Modem object/method names are DISCOVERED at runtime: after session login
+// we `list` ubus objects, pick modem-looking objects, and map method names
+// by keyword with fallbacks. The mu300 family is now source-verified
+// (2026-12-20, dikeckaan/mu300-linux luci-app-mu300 and its kanoqwq
+// u30pro_openwrt fork that the F50 Pro firmware derives from): object
+// `mu300dash` with sms_list/sms_show/sms_send/sms_job/sms_delete,
+// sim_get, data_sim_get/data_sim_set/data_sim_status and
+// physical_sim_get. All params are Strings; `slot` is the logical stack
+// "0"/"1" (not a physical card id), sms_send is async (poll sms_job),
+// data_sim_set is async (poll data_sim_status), and replies carry an
+// `ok` flag that must be checked — a rejected send still returns ubus
+// success. Standard objects (session, system, network.interface,
+// iwinfo, dhcp/luci-rpc leases) follow stock OpenWrt.
 //
 // Credentials: the root password is read from the same Keychain store as the
 // stock admin password (keyed by gateway IP) and is only ever sent to the
@@ -185,8 +192,11 @@ public struct OpenWrtDiscoveredAPI: Equatable, Sendable {
     public var smsSendMethod: String?
     public var smsDeleteMethod: String?
     public var smsMarkReadMethod: String?
+    public var smsJobMethod: String?
     public var simSwitchMethod: String?
+    public var simSwitchStatusMethod: String?
     public var simInfoMethod: String?
+    public var physicalSimMethod: String?
 
     public var hasModemWrites: Bool {
         smsSendMethod != nil && simSwitchMethod != nil
@@ -252,13 +262,21 @@ public struct OpenWrtDiscoveredAPI: Equatable, Sendable {
                                               "send", "sms_send_message"]),
             smsDeleteMethod: pick(modemObject, ["delete_sms", "sms_delete", "delete_message",
                                                 "delete", "remove_sms", "del_sms"]),
+            // mu300 has no mark-read method: sms_show returns the full text
+            // and marks the message read as a side effect.
             smsMarkReadMethod: pick(modemObject, ["mark_read", "mark_sms_read", "set_read",
-                                                  "sms_mark_read", "read_message", "set_msg_read"]),
-            simSwitchMethod: pick(modemObject, ["switch_sim", "sim_switch", "set_sim",
-                                                "switch_slot", "set_slot", "select_sim",
-                                                "change_sim", "sim_select", "switch_card"]),
-            simInfoMethod: pick(modemObject, ["sim_info", "get_sim", "sim_status",
-                                              "list_sim", "slots", "cards", "sim_list"])
+                                                  "sms_mark_read", "sms_show", "read_message",
+                                                  "set_msg_read"]),
+            smsJobMethod: pick(modemObject, ["sms_job"]),
+            simSwitchMethod: pick(modemObject, ["data_sim_set", "switch_sim", "sim_switch",
+                                                "set_sim", "switch_slot", "set_slot",
+                                                "select_sim", "change_sim", "sim_select",
+                                                "switch_card"]),
+            simSwitchStatusMethod: pick(modemObject, ["data_sim_status"]),
+            simInfoMethod: pick(modemObject, ["sim_get", "data_sim_get", "sim_info",
+                                              "get_sim", "sim_status", "list_sim",
+                                              "slots", "cards", "sim_list"]),
+            physicalSimMethod: pick(modemObject, ["physical_sim_get"])
         )
     }
 }
@@ -289,11 +307,15 @@ public enum OpenWrtPayloadParser {
         for (offset, dict) in best.enumerated() {
             let value = OpenWrtJSONValue.object(dict)
             let number = value.field(["number", "phone", "sender", "address", "from", "msisdn", "peer"])?.stringValue ?? ""
-            let body = value.field(["body", "content", "text", "message", "msg"])?.stringValue ?? ""
+            // mu300 sms_list rows carry only a truncated `preview`; the full
+            // body needs sms_show, which also marks the message read, so
+            // listing deliberately stays with the preview.
+            let body = value.field(["body", "content", "text", "message", "msg", "preview"])?.stringValue ?? ""
             guard !number.isEmpty || !body.isEmpty else { continue }
             let id = value.field(["id", "index", "msg_id", "message_id"])?.stringValue ?? "owrt-\(offset)"
             let rawDate = value.field(["date", "time", "timestamp", "datetime", "received_at", "created_at"])?.stringValue ?? ""
-            let tag = parseSmsTag(value.field(["tag", "read", "is_read", "status", "state", "unread"]))
+            var tag = parseSmsTag(value.field(["tag", "read", "is_read", "status", "state", "unread"]))
+            if value.field(["dir"])?.stringValue?.lowercased() == "mo" { tag = .sent }
             items.append(SmsItem(
                 id: id,
                 number: number,
@@ -359,13 +381,21 @@ public enum OpenWrtPayloadParser {
     }
 
     /// Maps a free-form active-SIM descriptor onto the existing card model.
-    /// Numeric OpenWrt slot indices are a guess (0 = first physical slot);
-    /// stock wire values 11/12 keep their meaning.
+    /// mu300 reports the logical data stack as `actual_sim`/`data_sim`
+    /// (0 or 1); those win over any nested per-slot `slot` fields, so
+    /// aliases are probed in priority order, one at a time. Stock wire
+    /// values 11/12 keep their meaning.
     public static func parseActiveSim(from payload: OpenWrtJSONValue) -> SimCardOption? {
-        let raw = payload.deepField([
-            "active_sim", "current_sim", "active_slot", "sim_slot", "slot",
-            "active_card", "sim_index", "card_index", "selected_sim"
-        ])?.stringValue?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        var raw = ""
+        for alias in ["actual_sim", "data_sim", "active_sim", "current_sim",
+                      "saved_sim", "active_slot", "sim_slot",
+                      "active_card", "sim_index", "card_index", "selected_sim"] {
+            if let value = payload.deepField([alias])?.stringValue?
+                .trimmingCharacters(in: .whitespaces).lowercased(), !value.isEmpty {
+                raw = value
+                break
+            }
+        }
         guard !raw.isEmpty else { return nil }
         if raw == "11" { return .sim1 }
         if raw == "12" { return .sim2 }
@@ -725,13 +755,19 @@ extension OpenWrtRouterClient {
         let sysInfo = await optionalAuthedCall(host: host, object: "system", method: "info")
         let interfaces = await optionalAuthedCall(host: host, object: "network.interface", method: "dump")
 
-        var modem: OpenWrtJSONValue?
-        if let object = api.modemObject, let method = api.statusMethod {
-            modem = await optionalAuthedCall(host: host, object: object, method: method)
-        }
         var simInfo: OpenWrtJSONValue?
         if let object = api.modemObject, let method = api.simInfoMethod, method != api.statusMethod {
             simInfo = await optionalAuthedCall(host: host, object: object, method: method)
+        }
+        var modem: OpenWrtJSONValue?
+        if let object = api.modemObject, let method = api.statusMethod {
+            // mu300 status is scoped by logical slot ("0"/"1" as String);
+            // follow the actual data stack from sim_get.
+            var args: [String: Any] = [:]
+            if object == "mu300dash" {
+                args["slot"] = Self.logicalSlot(from: simInfo) ?? "0"
+            }
+            modem = await optionalAuthedCall(host: host, object: object, method: method, args: args)
         }
         let modemPayload = modem ?? simInfo ?? .null
 
@@ -923,6 +959,36 @@ extension OpenWrtRouterClient {
 
     // MARK: SMS
 
+    /// Logical mu300 stack ("0"/"1") from a sim_get payload, if present.
+    static func logicalSlot(from simInfo: OpenWrtJSONValue?) -> String? {
+        guard let simInfo else { return nil }
+        for alias in ["actual_sim", "data_sim", "saved_sim"] {
+            if let value = simInfo.field([alias])?.stringValue,
+               value == "0" || value == "1" {
+                return value
+            }
+        }
+        return nil
+    }
+
+    /// Current logical slot for slot-scoped mu300 calls; defaults to "0"
+    /// when sim_get is unavailable (single-SIM devices).
+    private func currentLogicalSlot(host: String, api: OpenWrtDiscoveredAPI) async -> String {
+        guard let object = api.modemObject, let method = api.simInfoMethod,
+              let info = await optionalAuthedCall(host: host, object: object, method: method)
+        else { return "0" }
+        return Self.logicalSlot(from: info) ?? "0"
+    }
+
+    /// mu300 replies carry `ok` (1/0) inside a successful ubus result;
+    /// a rejected operation must not read as success.
+    static func requireOk(_ payload: OpenWrtJSONValue) throws {
+        if let ok = payload.field(["ok"])?.intValue, ok == 0 {
+            let message = payload.field(["error"])?.stringValue ?? "设备拒绝了操作"
+            throw RouterClientError.writeRejected(message)
+        }
+    }
+
     private func requireModemMethod(
         host: String,
         _ pick: (OpenWrtDiscoveredAPI) -> String?,
@@ -942,10 +1008,42 @@ extension OpenWrtRouterClient {
     }
 
     public func fetchSms(host: String) async throws -> (items: [SmsItem], used: Int, total: Int) {
+        let api = try await discoveredAPI(host: host)
         let (object, method) = try await requireModemMethod(
             host: host, { $0.smsListMethod }, allowUnverifiedWrites: true, write: false
         )
-        // Try common argument shapes; only advance on ubus-level rejection.
+        if object == "mu300dash" {
+            // Source-verified shape: sms_list {page: String, slot: String},
+            // 10 messages per page, reply {total, unread, page, pages,
+            // sim_used, sim_total, msgs:[{id,status,dir,peer,time,preview}]}.
+            let slot = await currentLogicalSlot(host: host, api: api)
+            var items: [SmsItem] = []
+            var total = 0
+            var simUsed = 0
+            var simTotal = 0
+            var page = 1
+            while page <= 5 {
+                let payload = try await authedCall(
+                    host: host, object: object, method: method,
+                    args: ["page": String(page), "slot": slot]
+                )
+                if let error = payload.field(["error"])?.stringValue {
+                    throw RouterClientError.networkFailure(error)
+                }
+                items.append(contentsOf: OpenWrtPayloadParser.parseSmsItems(from: payload))
+                total = Int(payload.field(["total"])?.intValue ?? Int64(items.count))
+                simUsed = Int(payload.field(["sim_used"])?.intValue ?? 0)
+                simTotal = Int(payload.field(["sim_total"])?.intValue ?? 0)
+                let pages = Int(payload.field(["pages"])?.intValue ?? 1)
+                if page >= pages { break }
+                page += 1
+            }
+            // Capacity is the SIM storage when reported, else the pool size.
+            return (items, simTotal > 0 ? simUsed : items.count,
+                    simTotal > 0 ? simTotal : max(total, items.count))
+        }
+        // Generic fallback: try common argument shapes; only advance on
+        // ubus-level rejection.
         let argVariants: [[String: Any]] = [
             [:],
             ["page": 0, "count": 500],
@@ -986,10 +1084,45 @@ extension OpenWrtRouterClient {
         guard !SmsComposerHelper.counterInfo(for: body).isOverLimit else {
             throw RouterClientError.smsBodyInvalid("短信内容超出 5 条长短信上限（最多 335 字符）")
         }
+        let api = try await discoveredAPI(host: host)
         let (object, method) = try await requireModemMethod(
             host: host, { $0.smsSendMethod },
             allowUnverifiedWrites: allowUnverifiedWrites, write: true
         )
+        if object == "mu300dash" {
+            // Source-verified shape: sms_send {num, text, slot} (all
+            // Strings) starts an async job; sms_job {slot} reports
+            // {running:1} then {done:1, ok, error?, busy?}. The send
+            // goes out on the current data stack, so slot follows
+            // sim_get, not the caller's card guess.
+            let slot = await currentLogicalSlot(host: host, api: api)
+            let started = try await authedCall(
+                host: host, object: object, method: method,
+                args: ["num": cleanTo, "text": body, "slot": slot],
+                isWrite: true
+            )
+            try Self.requireOk(started)
+            guard let jobMethod = api.smsJobMethod else { return }
+            // Backend job limit is 110 s; poll a little past it. A
+            // timeout is ambiguous (the SMS may still go out), so the
+            // error tells the user to check instead of resending.
+            for _ in 0..<115 {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let job = await optionalAuthedCall(
+                    host: host, object: object, method: jobMethod,
+                    args: ["slot": slot]
+                ) else { continue }
+                if job.field(["running"])?.intValue == 1 { continue }
+                if job.field(["done"])?.intValue == 1 {
+                    try Self.requireOk(job)
+                    return
+                }
+                if job.field(["none"])?.intValue == 1 { return }
+            }
+            throw RouterClientError.writeRejected(
+                "短信发送结果未确认，请在面板短信中心核对，不要重复发送"
+            )
+        }
         var base: [String: Any] = ["number": cleanTo, "body": body]
         if let activeSim {
             base["sim_slot"] = activeSim.rawValue
@@ -1004,8 +1137,9 @@ extension OpenWrtRouterClient {
         var lastError: Error?
         for args in variants {
             do {
-                _ = try await authedCall(host: host, object: object, method: method,
-                                         args: args, isWrite: true)
+                let payload = try await authedCall(host: host, object: object, method: method,
+                                                   args: args, isWrite: true)
+                try Self.requireOk(payload)
                 return
             } catch let error as UbusCallError where error.isMethodMissing || error.code == 2 {
                 // Rejected before execution; safe to try the next shape.
@@ -1019,10 +1153,26 @@ extension OpenWrtRouterClient {
     }
 
     public func deleteSms(host: String, ids: [String], allowUnverifiedWrites: Bool) async throws {
+        let api = try await discoveredAPI(host: host)
         let (object, method) = try await requireModemMethod(
             host: host, { $0.smsDeleteMethod },
             allowUnverifiedWrites: allowUnverifiedWrites, write: true
         )
+        if object == "mu300dash" {
+            // sms_delete {id: String, sim: String, slot: String};
+            // sim "1" would also erase from SIM storage — MiFiBar
+            // deletes the local pool copy only, like the panel default.
+            let slot = await currentLogicalSlot(host: host, api: api)
+            for id in ids {
+                let payload = try await authedCall(
+                    host: host, object: object, method: method,
+                    args: ["id": id, "sim": "0", "slot": slot],
+                    isWrite: true
+                )
+                try Self.requireOk(payload)
+            }
+            return
+        }
         for id in ids {
             let idValue: Any = Int(id) ?? id
             let variants: [[String: Any]] = [
@@ -1035,8 +1185,9 @@ extension OpenWrtRouterClient {
             var lastError: Error?
             for args in variants where !done {
                 do {
-                    _ = try await authedCall(host: host, object: object, method: method,
-                                             args: args, isWrite: true)
+                    let payload = try await authedCall(host: host, object: object, method: method,
+                                                       args: args, isWrite: true)
+                    try Self.requireOk(payload)
                     done = true
                 } catch let error as UbusCallError where error.isMethodMissing || error.code == 2 {
                     lastError = error
@@ -1049,15 +1200,27 @@ extension OpenWrtRouterClient {
     public func markSmsRead(host: String, ids: [String], allowUnverifiedWrites: Bool) async throws {
         let api = try await discoveredAPI(host: host)
         // Marking read is cosmetic; if the firmware exposes no method, no-op
-        // instead of failing the whole SMS tab.
+        // instead of failing the whole SMS tab. On mu300 this maps to
+        // sms_show {id: String, slot: String}, which marks read as a
+        // side effect of returning the full text.
         guard let object = api.modemObject, let method = api.smsMarkReadMethod else { return }
         if !api.hasModemWrites, !allowUnverifiedWrites {
             throw RouterClientError.unverifiedModelWriteBlocked("F50 Pro (OpenWrt)")
         }
+        let slot = object == "mu300dash" ? await currentLogicalSlot(host: host, api: api) : nil
         for id in ids {
+            var args: [String: Any] = [:]
+            if object == "mu300dash" {
+                args["id"] = id
+            } else if let numeric = Int(id) {
+                args["id"] = numeric
+            } else {
+                args["id"] = id
+            }
+            if let slot { args["slot"] = slot }
             _ = try? await authedCall(
                 host: host, object: object, method: method,
-                args: ["id": Int(id) ?? id], isWrite: true
+                args: args, isWrite: true
             )
         }
     }
@@ -1065,7 +1228,7 @@ extension OpenWrtRouterClient {
     // MARK: SIM switching (explicit user action only; never called from polling)
 
     static func slotIndex(for card: SimCardOption) -> Int {
-        // Guessed OpenWrt slot numbering; verify against `ubus list` + panel.
+        // Generic-fallback numbering only; mu300 uses mu300Target below.
         switch card {
         case .sim1: return 0
         case .sim2: return 1
@@ -1075,16 +1238,88 @@ extension OpenWrtRouterClient {
         }
     }
 
+    /// mu300 data_sim_set target string for a card option.
+    /// F50 Pro physical cards (source-verified): built-in 1/2/3 are ids
+    /// 0/1/2, external SIM1 is id 4 (logical stack 1) and external SIM2
+    /// is id 3 (logical stack 0) — the board's reversed pSIM mapping.
+    /// The stock scheme's eSIM raw values 0/1/2 line up with built-in
+    /// ids; physical SIM1/2 map to the external ids. Without physical
+    /// card support, only the logical stacks "0"/"1" are addressable.
+    static func mu300Target(for card: SimCardOption, physicalModel: String?) -> String? {
+        if physicalModel == "f50pro" {
+            switch card {
+            case .esimCM: return "f50pro-card-0"
+            case .esimCT: return "f50pro-card-1"
+            case .esimCU: return "f50pro-card-2"
+            case .sim1: return "f50pro-card-4"
+            case .sim2: return "f50pro-card-3"
+            }
+        }
+        switch card {
+        case .sim1: return "0"
+        case .sim2: return "1"
+        case .esimCM, .esimCT, .esimCU: return nil
+        }
+    }
+
     public func switchSim(
         host: String,
         target: SimCardOption,
         allowUnverifiedWrites: Bool
     ) async throws {
+        let api = try await discoveredAPI(host: host)
         let (object, method) = try await requireModemMethod(
             host: host, { $0.simSwitchMethod },
             allowUnverifiedWrites: allowUnverifiedWrites, write: true
         )
-        // Send every plausible key at once; firmware picks the one it knows.
+        if object == "mu300dash", method == "data_sim_set" {
+            // Source-verified: data_sim_set {target: String} starts an
+            // async job {ok, id}; data_sim_status {id: String} reports
+            // {state: queued|running|done|error, ok, error?}. The panel
+            // polls for up to 240 s.
+            var physicalModel: String?
+            if let physicalMethod = api.physicalSimMethod,
+               let physical = await optionalAuthedCall(
+                   host: host, object: object, method: physicalMethod
+               ), physical.field(["supported"])?.boolValue == true {
+                physicalModel = physical.field(["model"])?.stringValue
+            }
+            guard let targetValue = Self.mu300Target(for: target, physicalModel: physicalModel)
+            else {
+                throw RouterClientError.writeRejected(
+                    "当前固件不支持按此卡源切换，请在面板 SIM 管理页操作"
+                )
+            }
+            let started = try await authedCall(
+                host: host, object: object, method: method,
+                args: ["target": targetValue], isWrite: true
+            )
+            try Self.requireOk(started)
+            guard let jobId = started.field(["id"])?.stringValue,
+                  let statusMethod = api.simSwitchStatusMethod else { return }
+            for _ in 0..<240 {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let job = await optionalAuthedCall(
+                    host: host, object: object, method: statusMethod,
+                    args: ["id": jobId]
+                ) else { continue }
+                switch job.field(["state"])?.stringValue {
+                case "done":
+                    try Self.requireOk(job)
+                    return
+                case "error":
+                    try Self.requireOk(job)
+                    throw RouterClientError.writeRejected("切卡失败，请在面板确认 SIM 状态")
+                default:
+                    continue
+                }
+            }
+            throw RouterClientError.writeRejected(
+                "切卡结果未确认，请在面板 SIM 管理页核对当前上网卡"
+            )
+        }
+        // Generic fallback: send every plausible key at once; firmware
+        // picks the one it knows.
         let args: [String: Any] = [
             "slot": Self.slotIndex(for: target),
             "index": Self.slotIndex(for: target),
@@ -1092,12 +1327,10 @@ extension OpenWrtRouterClient {
             "card_index": target.activeSlotTempWebCardIndex,
             "sim": target.rawValue
         ]
-        _ = try await authedCall(host: host, object: object, method: method,
-                                 args: args, isWrite: true)
+        let payload = try await authedCall(host: host, object: object, method: method,
+                                           args: args, isWrite: true)
+        try Self.requireOk(payload)
         // Best-effort confirmation: poll modem status for the new active SIM.
-        // A timeout here does not mean the switch failed (modem re-registration
-        // can take a while), so only surface hard errors above.
-        let api = try await discoveredAPI(host: host)
         guard let statusMethod = api.statusMethod else { return }
         for _ in 0..<15 {
             try await Task.sleep(nanoseconds: 2_000_000_000)

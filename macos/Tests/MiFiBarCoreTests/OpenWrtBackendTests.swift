@@ -214,4 +214,24 @@ struct OpenWrtBackendTests {
             == ["aa:aa:aa:aa:aa:01", "aa:aa:aa:aa:aa:03"])
         #expect(OpenWrtRouterClient.hostapdClientMacs(from: .object([:])).isEmpty)
     }
+
+    @Test("mu300 status wifi.clients parse; missing wifi is nil")
+    func wifiClients() {
+        let status = OpenWrtJSONValue.object([
+            "wifi": .object([
+                "up": .int(1),
+                "clients_n": .int(2),
+                "clients": .array([
+                    .object(["mac": .string("aa:aa:aa:aa:aa:01"), "host": .string("iphone"),
+                             "ip": .string("192.168.77.103")]),
+                    .object(["mac": .string("aa:aa:aa:aa:aa:03"), "host": .string(""),
+                             "ip": .string("192.168.77.105")])
+                ])
+            ])
+        ])
+        #expect(OpenWrtRouterClient.wifiClients(from: status)?.count == 2)
+        #expect(OpenWrtRouterClient.wifiClients(from: .object([:])) == nil)
+        let empty = OpenWrtJSONValue.object(["wifi": .object(["clients": .array([])])])
+        #expect(OpenWrtRouterClient.wifiClients(from: empty)?.count == 0)
+    }
 }

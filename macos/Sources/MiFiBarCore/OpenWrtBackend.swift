@@ -1038,6 +1038,14 @@ extension OpenWrtRouterClient {
         return Array(clients.keys)
     }
 
+    /// Client rows from a mu300 `status` payload's `wifi.clients`
+    /// (driver station table). Nil when the payload has no wifi section,
+    /// so callers can tell "no data" from "nobody associated".
+    static func wifiClients(from status: OpenWrtJSONValue) -> [OpenWrtJSONValue]? {
+        guard let wifi = status.field(["wifi"]), wifi.objectValue != nil else { return nil }
+        return wifi.field(["clients"])?.arrayValue ?? []
+    }
+
     /// Counts-only probe of the device-list sources, for the redacted
     /// diagnostic export. No MACs, IPs, or hostnames leave the device.
     public func deviceSourceDiagnostic(host: String) async -> [String: Any] {
@@ -1071,6 +1079,19 @@ extension OpenWrtRouterClient {
             }
         }
         out["hostapdClients"] = hostapd.isEmpty ? "unavailable" : hostapd
+        if let api = try? await discoveredAPI(host: host),
+           let object = api.modemObject, let method = api.statusMethod {
+            var args: [String: Any] = [:]
+            if object == "mu300dash" { args["slot"] = "0" }
+            if let status = await optionalAuthedCall(host: host, object: object, method: method, args: args),
+               let clients = Self.wifiClients(from: status) {
+                out["mu300WifiClients"] = clients.count
+            } else {
+                out["mu300WifiClients"] = "unavailable"
+            }
+        } else {
+            out["mu300WifiClients"] = "unavailable"
+        }
         return out
     }
 
@@ -1150,6 +1171,33 @@ extension OpenWrtRouterClient {
                         wireMac: norm.wireLower,
                         name: norm.displayUpper,
                         ip: "",
+                        isSelf: localIdentity.macAddressesLower.contains(norm.wireLower)
+                    )
+                }
+            }
+        }
+
+        // mu300 panel firmware ACLs refuse iwinfo/hostapd, but its own
+        // status payload carries wifi.clients from the driver's station
+        // table — the same association truth the LuCI panel shows.
+        if !associationAvailable,
+           let api = try? await discoveredAPI(host: host),
+           let object = api.modemObject, let method = api.statusMethod {
+            var args: [String: Any] = [:]
+            if object == "mu300dash" { args["slot"] = "0" }
+            if let status = await optionalAuthedCall(host: host, object: object, method: method, args: args),
+               let clients = Self.wifiClients(from: status) {
+                associationAvailable = true
+                for client in clients {
+                    guard let macRaw = client.field(["mac", "macaddr"])?.stringValue,
+                          let norm = MacAddressHelper.normalize(macRaw) else { continue }
+                    let hostName = client.field(["host", "hostname", "name"])?.stringValue ?? ""
+                    associatedByMac[norm.wireLower] = ConnectedDevice(
+                        id: norm.wireLower,
+                        displayMac: norm.displayUpper,
+                        wireMac: norm.wireLower,
+                        name: hostName.isEmpty ? norm.displayUpper : hostName,
+                        ip: client.field(["ip", "ipaddr"])?.stringValue ?? "",
                         isSelf: localIdentity.macAddressesLower.contains(norm.wireLower)
                     )
                 }

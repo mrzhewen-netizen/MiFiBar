@@ -516,20 +516,18 @@ public actor OpenWrtRouterClient {
     /// An unauthenticated `list` may be refused, but a JSON-RPC shaped
     /// reply (result or error) still proves OpenWrt.
     public func probe(host: String) async -> Bool {
-        do {
-            _ = try await rpc(host: host, method: "list", params: [])
-            return true
-        } catch let error as RouterClientError {
-            if case .networkFailure = error {
-                // postUbus throws networkFailure only for unparseable bodies;
-                // rpc() rethrows RPC errors with the server's message. A
-                // parseable RPC error means rpcd answered.
-                return error.errorDescription != "OpenWrt 网关返回了无法解析的响应"
-            }
-            return false
-        } catch {
+        // Strict shape check: only a JSON-RPC reply (jsonrpc/result/error
+        // keys) counts. Stock ZTE JSON must never look like rpcd.
+        let body: [String: Any] = [
+            "jsonrpc": "2.0", "id": 1, "method": "list", "params": [Any]()
+        ]
+        guard let response = try? await postUbus(host: host, body: body, isWrite: false),
+              response.objectValue != nil else {
             return false
         }
+        // rpcd always echoes jsonrpc; stock ZTE replies never carry it
+        // (they do carry a bare "result" field, which must not match).
+        return response.field(["jsonrpc"])?.stringValue == "2.0"
     }
 
     private func login(host: String, explicitPassword: String? = nil) async throws -> String {

@@ -1058,7 +1058,21 @@ public actor RouterClient {
         } catch {
             // Auto mode: a gateway that is not stock ZTE may be OpenWrt
             // (dual-boot F50 Pro). Probe rpcd once and fall over if present.
-            if backendMode == .auto, await detectOpenWrt(ip: ip) {
+            // Only transport/shape failures suggest a non-stock gateway.
+            // Auth and login errors prove stock firmware answered, so
+            // probing then would only disturb the stock session.
+            let probeWorthy: Bool
+            if let clientError = error as? RouterClientError {
+                switch clientError {
+                case .networkFailure, .httpStatus, .notF50Pro, .redirectBlocked:
+                    probeWorthy = true
+                default:
+                    probeWorthy = false
+                }
+            } else {
+                probeWorthy = true
+            }
+            if probeWorthy, backendMode == .auto, await detectOpenWrt(ip: ip) {
                 return try await openWrtClient.fetchOverview(
                     host: openWrtHost(for: ip),
                     allowSessionAuth: allowSessionAuth
@@ -1579,11 +1593,10 @@ public actor RouterClient {
         allowUnverifiedWrites: Bool = false
     ) async throws -> ParsedOverviewResult {
         clearReadAuthLatch(for: ip)
-        var useOpenWrt = backendMode == .openWrt
-        if backendMode == .auto {
-            useOpenWrt = await detectOpenWrt(ip: ip)
-        }
-        if useOpenWrt {
+        // Auto mode verifies stock first (fetchOverview falls over to
+        // OpenWrt on stock failure); only a previously resolved OpenWrt
+        // gateway or explicit OpenWrt mode goes straight to ubus.
+        if await shouldUseOpenWrt(ip: ip) {
             // Explicit password is verified by ubus login inside; the caller
             // saves it to Keychain only after this succeeds.
             return try await openWrtClient.verify(
@@ -1592,7 +1605,25 @@ public actor RouterClient {
             )
         }
         let hasExplicit = !(explicitPassword ?? "").isEmpty
-        let overview = try await fetchOverview(ip: ip, allowSessionAuth: !hasExplicit)
+        let overview: ParsedOverviewResult
+        do {
+            overview = try await fetchOverview(ip: ip, allowSessionAuth: !hasExplicit)
+        } catch {
+            if backendMode == .auto, await detectOpenWrt(ip: ip) {
+                return try await openWrtClient.verify(
+                    host: openWrtHost(for: ip),
+                    explicitPassword: explicitPassword
+                )
+            }
+            throw error
+        }
+        if await shouldUseOpenWrt(ip: ip) {
+            // fetchOverview fell over to OpenWrt; verify the password there.
+            return try await openWrtClient.verify(
+                host: openWrtHost(for: ip),
+                explicitPassword: explicitPassword
+            )
+        }
         if let pwd = explicitPassword, !pwd.isEmpty {
             let genBeforeAuth = sessionGeneration
             _ = try await ensureAuthenticated(

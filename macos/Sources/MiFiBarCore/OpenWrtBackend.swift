@@ -1024,6 +1024,56 @@ extension OpenWrtRouterClient {
         return Array(online.values)
     }
 
+    static let hostapdObjectCandidates = [
+        "hostapd.wlan0", "hostapd.wlan1",
+        "hostapd.phy0-ap0", "hostapd.phy1-ap0",
+        "hostapd.phy0-ap1", "hostapd.phy1-ap1",
+        "hostapd.ap0", "hostapd.ap1"
+    ]
+
+    /// MAC keys from a hostapd `get_clients` payload:
+    /// `{"clients": {"aa:bb:cc:dd:ee:ff": {...}, ...}}`.
+    static func hostapdClientMacs(from payload: OpenWrtJSONValue) -> [String] {
+        guard let clients = payload.field(["clients"])?.objectValue else { return [] }
+        return Array(clients.keys)
+    }
+
+    /// Counts-only probe of the device-list sources, for the redacted
+    /// diagnostic export. No MACs, IPs, or hostnames leave the device.
+    public func deviceSourceDiagnostic(host: String) async -> [String: Any] {
+        var out: [String: Any] = [:]
+        if let leases = await optionalAuthedCall(host: host, object: "luci-rpc", method: "getDHCPLeases") {
+            out["dhcpLeases"] = leases.objectArrays().flatMap { $0 }.count
+        } else {
+            out["dhcpLeases"] = "unavailable"
+        }
+        if let devices = await optionalAuthedCall(host: host, object: "iwinfo", method: "devices"),
+           let names = devices.field(["devices"])?.arrayValue?.compactMap({ $0.stringValue }) {
+            var perInterface: [String: Any] = [:]
+            for name in names {
+                if let assoc = await optionalAuthedCall(
+                    host: host, object: "iwinfo", method: "assoclist",
+                    args: ["device": name]
+                ) {
+                    perInterface[name] = assoc.objectArrays().flatMap { $0 }.count
+                } else {
+                    perInterface[name] = "unavailable"
+                }
+            }
+            out["iwinfoAssoclist"] = perInterface
+        } else {
+            out["iwinfoAssoclist"] = "unavailable"
+        }
+        var hostapd: [String: Any] = [:]
+        for object in Self.hostapdObjectCandidates {
+            if let payload = await optionalAuthedCall(host: host, object: object, method: "get_clients") {
+                hostapd[object] = Self.hostapdClientMacs(from: payload).count
+            }
+        }
+        out["hostapdClients"] = hostapd.isEmpty ? "unavailable" : hostapd
+        return out
+    }
+
     public func fetchDevices(
         host: String,
         localIdentity: LocalNetworkIdentity
@@ -1070,6 +1120,30 @@ extension OpenWrtRouterClient {
                     let value = OpenWrtJSONValue.object(dict)
                     guard let macRaw = value.field(["mac", "macaddr", "mac_addr"])?.stringValue,
                           let norm = MacAddressHelper.normalize(macRaw) else { continue }
+                    associatedByMac[norm.wireLower] = ConnectedDevice(
+                        id: norm.wireLower,
+                        displayMac: norm.displayUpper,
+                        wireMac: norm.wireLower,
+                        name: norm.displayUpper,
+                        ip: "",
+                        isSelf: localIdentity.macAddressesLower.contains(norm.wireLower)
+                    )
+                }
+            }
+        }
+
+        // Some firmware ACLs refuse iwinfo; hostapd's per-interface
+        // get_clients is the other association source. Object names vary
+        // by radio layout and ubus list may be ACL-denied, so probe the
+        // common candidates directly.
+        if !associationAvailable {
+            for object in Self.hostapdObjectCandidates {
+                guard let payload = await optionalAuthedCall(
+                    host: host, object: object, method: "get_clients"
+                ) else { continue }
+                associationAvailable = true
+                for macRaw in Self.hostapdClientMacs(from: payload) {
+                    guard let norm = MacAddressHelper.normalize(macRaw) else { continue }
                     associatedByMac[norm.wireLower] = ConnectedDevice(
                         id: norm.wireLower,
                         displayMac: norm.displayUpper,

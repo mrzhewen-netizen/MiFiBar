@@ -1521,7 +1521,8 @@ public actor RouterClient {
             let payload: [String: Any] = [
                 "backend": "openwrt-ubus",
                 "modemObject": api.modemObject ?? "",
-                "objects": api.methodsByObject
+                "objects": api.methodsByObject,
+                "deviceSources": await openWrtClient.deviceSourceDiagnostic(host: openWrtHost(for: ip))
             ]
             let data = try JSONSerialization.data(
                 withJSONObject: payload,

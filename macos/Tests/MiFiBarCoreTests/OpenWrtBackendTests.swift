@@ -201,4 +201,17 @@ struct OpenWrtBackendTests {
         let fallback = OpenWrtRouterClient.onlineDevices(leases: leases, associated: nil)
         #expect(fallback.count == 3)
     }
+
+    @Test("hostapd get_clients MAC keys parse")
+    func hostapdClients() {
+        let payload = OpenWrtJSONValue.object([
+            "clients": .object([
+                "aa:aa:aa:aa:aa:01": .object(["signal": .int(-50)]),
+                "aa:aa:aa:aa:aa:03": .object(["signal": .int(-60)])
+            ])
+        ])
+        #expect(Set(OpenWrtRouterClient.hostapdClientMacs(from: payload))
+            == ["aa:aa:aa:aa:aa:01", "aa:aa:aa:aa:aa:03"])
+        #expect(OpenWrtRouterClient.hostapdClientMacs(from: .object([:])).isEmpty)
+    }
 }

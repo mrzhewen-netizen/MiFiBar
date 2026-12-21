@@ -189,9 +189,9 @@ public enum SimCardOption: String, CaseIterable, Identifiable, Codable, Sendable
             switch self {
             case .sim1: return "实体 SIM1"
             case .sim2: return "实体 SIM2"
-            case .esimCT: return "内置 SIM1"
-            case .esimCU: return "内置 SIM2"
-            case .esimCM: return "内置 SIM3"
+            case .esimCM: return "移动 eSIM"
+            case .esimCT: return "电信 eSIM"
+            case .esimCU: return "联通 eSIM"
             }
         case .v50SinglePhysicalAndEsim:
             switch self {
@@ -226,9 +226,9 @@ public enum SimCardOption: String, CaseIterable, Identifiable, Codable, Sendable
             switch self {
             case .sim1: return "实体 SIM1"
             case .sim2: return "实体 SIM2"
-            case .esimCT: return "内置 SIM1 (eSIM)"
-            case .esimCU: return "内置 SIM2 (eSIM)"
-            case .esimCM: return "内置 SIM3 (eSIM)"
+            case .esimCM: return "内置移动 eSIM"
+            case .esimCT: return "内置电信 eSIM"
+            case .esimCU: return "内置联通 eSIM"
             }
         case .v50SinglePhysicalAndEsim:
             switch self {

@@ -518,9 +518,11 @@ public final class MiFiViewModel: ObservableObject {
         ) ?? .auto
         self.openWrtHost = defaults.string(forKey: Keys.openWrtHost) ?? ""
         self.openWrtUsername = defaults.string(forKey: Keys.openWrtUsername) ?? "root"
-        let backendMode = self.gatewayBackendMode
-        let backendHost = self.openWrtHost
-        let backendUser = self.openWrtUsername
+        let backendMode = GatewayBackendMode(
+            rawValue: defaults.string(forKey: Keys.gatewayBackendMode) ?? ""
+        ) ?? .auto
+        let backendHost = defaults.string(forKey: Keys.openWrtHost) ?? ""
+        let backendUser = defaults.string(forKey: Keys.openWrtUsername) ?? "root"
         Task { [routerClient] in
             await routerClient.configureBackend(
                 mode: backendMode,
